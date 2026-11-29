@@ -10,7 +10,7 @@ from urllib.request import urlopen
 import msgspec
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from transformers.image_processing_utils import BatchFeature
 
 IMAGE_PREPROCESSING = {
@@ -65,6 +65,12 @@ def _decode_rgb(image_bytes: bytes) -> np.ndarray:
         image_bytes += b"\xff\xd9"
     with Image.open(io.BytesIO(image_bytes)) as image:
         image.load()
+        if image.format == "JPEG":
+            try:
+                # Malformed orientation metadata must not reject a decodable photo.
+                ImageOps.exif_transpose(image, in_place=True)
+            except (OSError, SyntaxError, TypeError, ValueError):
+                pass
         if not image.has_transparency_data:
             return np.array(image.convert("RGB"), dtype=np.uint8)
         rgba = np.array(image.convert("RGBA"), dtype=np.uint16)
