@@ -258,6 +258,11 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
             indices = torch.where(valid, indices, self._f_rnn_buf.shape[0] - 1)
         self.store_f_rnn(indices, last_hidden)
 
+    def _rope_positions(self, positions):
+        # The fixed-width speculative block can reach past the last RoPE row.
+        # Only its out-of-context tail needs a safe index; keep KV slots intact.
+        return positions.clamp_max(self.config.max_position_embeddings - 1)
+
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
         batch_size, remainder = divmod(input_ids.numel(), self.block_size)
@@ -270,7 +275,7 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         return DFlashDraftModel.forward(
             self,
             input_ids,
-            positions,
+            self._rope_positions(positions),
             forward_batch,
             input_embeds=input_embeds,
             **kwargs,
@@ -301,6 +306,7 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         if swa_loc is None and isinstance(pool, SWAKVPool):
             # Static verify capture can supply only full-space locations.
             swa_loc = pool.translate_loc_from_full_to_swa(cache_loc)
+        positions = self._rope_positions(positions)
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             context = self._mix_norm(targets, i, layer.dflare_norm)
