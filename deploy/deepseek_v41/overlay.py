@@ -143,6 +143,7 @@ def pack(manifest, output):
         f"runtime-overlay/sglang/{name}" for name in manifest["baseline_symlinks"]
     ]
     names += [
+        "tests/test_encoding_dsv41.py",
         "tests/test_logprob_rows.py",
         "tests/test_overlay.py",
         "tests/test_sm120_extra_slots.py",

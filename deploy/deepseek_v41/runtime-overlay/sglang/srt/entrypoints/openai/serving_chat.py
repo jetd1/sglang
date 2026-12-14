@@ -689,6 +689,12 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _resolve_dsv41_reasoning_effort(self, value: Any) -> Union[str, int]:
         """Request effort for the V4.1 encoder; unsupported tiers warn once and fall back."""
+        # V4.1 OpenAI aliases. The request validator turns thinking off for
+        # "none" unless explicitly overridden; only then is its budget used.
+        if value == "minimal":
+            return "low"
+        if value in ("medium", "none"):
+            return "high"
         effort = chat_encoding.resolve_dsv41_reasoning_effort(value)
         if effort is not None:
             return effort
@@ -1473,18 +1479,22 @@ class OpenAIServingChat(OpenAIServingBase):
                     ),
                     return_multi_modal_data=True,
                 )
+                image_token_id = None
                 if media["images"]:
                     if not is_multimodal:
                         raise ValueError("image input is not supported for this model")
                     image_data.extend(image["url"] for image in media["images"])
-                    tokenizer = self.tokenizer_manager.tokenizer
-                    real_input = real_input.replace(
-                        encoding_dsv41.IMAGE_PLACEHOLDER,
-                        tokenizer.convert_ids_to_tokens(
-                            self.tokenizer_manager.model_config.hf_config.image_token_id
-                        ),
+                    image_token_id = (
+                        self.tokenizer_manager.model_config.hf_config.image_token_id
                     )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+                # Keep the annotated prompt intact through images and continuation.
+                prompt_ids = encoding_dsv41.tokenize_prompt(
+                    real_input,
+                    self.tokenizer_manager.tokenizer,
+                    image_token_id=image_token_id,
+                    assistant_prefix=assistant_prefix,
+                )
+                assistant_prefix = None
             else:
                 real_input = encoding_dsv32.encode_messages(
                     messages, thinking_mode=thinking_mode
