@@ -57,6 +57,12 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.layers.attention.dsv4.candidate_blocks import (
+    PrefillCandidateBlocks,
+    candidate_block_mask,
+    select_candidate_block_ids,
+)
+from sglang.srt.layers.attention.dsv4.dense_prefill_indexer import dense_prefill_topk
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -326,22 +332,6 @@ def _has_dense_fp4_indexer() -> bool:
     except ImportError:
         return False
     return hasattr(deep_gemm, "fp8_fp4_mqa_logits")
-
-
-def _dense_fp4_mqa_logits(
-    q_fp4: Tuple[torch.Tensor, torch.Tensor],
-    kv_fp4: Tuple[torch.Tensor, torch.Tensor],
-    weights: torch.Tensor,
-    ks: torch.Tensor,
-    ke: torch.Tensor,
-    max_seqlen_k: int,
-) -> torch.Tensor:
-    from deep_gemm import fp8_fp4_mqa_logits as fn
-
-    # q (int8 [T, H, 64], int32 [T, H]) x kv (int8 [L, 64], int32 [L]) -> fp32
-    # [T, max_seqlen_k]; row t's column j is k[ks_t + j], valid for j < ke_t - ks_t
-    # (the rest is garbage: the kernel rejects clean_logits).
-    return fn(q_fp4, kv_fp4, weights, ks, ke, False, max_seqlen_k)
 
 
 def _low_ratio_source_projections(layer, x, q_lora, positions, bufs):
@@ -1100,7 +1090,9 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         # Per-request candidate masks the candidate_source layer publishes for the
         # index_source layers after it (torch indexer scratch).
-        self.candidate_masks: Optional[List[torch.Tensor]] = None
+        self.candidate_masks: Optional[
+            Union[torch.Tensor, List[torch.Tensor], PrefillCandidateBlocks]
+        ] = None
         self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
 
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
@@ -1662,7 +1654,9 @@ class DeepseekV4AttnBackend(
             if tail.cp_metadata is not None
             else tail.extend_seq_lens_cpu
         )
-        if isinstance(self.candidate_masks, list) and self.candidate_masks:
+        if isinstance(self.candidate_masks, PrefillCandidateBlocks):
+            self.candidate_masks = self.candidate_masks.tail(tail_lens_cpu)
+        elif isinstance(self.candidate_masks, list) and self.candidate_masks:
             self.candidate_masks = [
                 mask[mask.shape[0] - t :]
                 for mask, t in zip(self.candidate_masks, tail_lens_cpu)
@@ -3029,7 +3023,7 @@ class DeepseekV4AttnBackend(
         elif is_decode_or_verify:
             self._low_ratio_index_topk_sm90_decode(layer, x, q_lora, req, pos)
         else:
-            self._low_ratio_index_topk_torch(layer, x, q_lora, req, pos)
+            self._low_ratio_index_topk_torch(layer, x, q_lora, req, pos, forward_batch)
 
     @staticmethod
     def _use_dense_fp4_prefill_indexer(forward_batch) -> bool:
@@ -3091,11 +3085,26 @@ class DeepseekV4AttnBackend(
                 // ratio
             )
             start += lc
-        empty_mask = torch.zeros(0, 0, dtype=torch.bool, device=device)
         num_tokens = pos.shape[0]
         if not slot_chunks or num_tokens == 0:
             if indexer.is_candidate_source:
-                self.candidate_masks = [empty_mask for _ in lc_per_req]
+                self.candidate_masks = PrefillCandidateBlocks(
+                    request_blocks=[
+                        torch.empty(
+                            (
+                                n,
+                                min(
+                                    indexer.candidate_topk_blocks,
+                                    (lc + indexer.candidate_block_size - 1)
+                                    // indexer.candidate_block_size,
+                                ),
+                            ),
+                            dtype=torch.int32,
+                            device=device,
+                        )
+                        for n, lc in zip(q_lens_cpu, lc_per_req)
+                    ]
+                )
             return
         k_slots = torch.cat(slot_chunks)
         k_fp4, k_sf = pool.get_low_ratio_index_k_fp4(layer.layer_id, k_slots)
@@ -3112,26 +3121,31 @@ class DeepseekV4AttnBackend(
             q_lens.to(torch.int64),
             output_size=num_tokens,
         )
-        logits = _dense_fp4_mqa_logits(
-            (q_fp4, q_sf),
-            (k_fp4, k_sf),
-            weights,
-            ks,
-            ks + compress_lens,
-            # the fused top-k reads score rows through 16-byte vectors
-            ceil_align(max(lc_per_req), 4),
-        )
-        if indexer.is_candidate_source or indexer.uses_candidates:
-            self._publish_or_consume_candidates(
-                indexer, logits, compress_lens, lc_per_req, q_lens_cpu, empty_mask
-            )
-        topk = indexer.index_topk
-        selected = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
-        topk_transform_ragged_v2(
-            logits, compress_lens, out_offsets=ks, out_indices=selected
+        candidates = (
+            self.candidate_masks
+            if indexer.uses_candidates and not indexer.is_candidate_source
+            else None
         )
         if indexer.uses_candidates and not indexer.is_candidate_source:
-            selected = _mask_topk_scores(logits, selected, ks)
+            assert isinstance(
+                candidates, PrefillCandidateBlocks
+            ), "prefill candidate blocks missing"
+        topk = indexer.index_topk
+        selected, published = dense_prefill_topk(
+            q=(q_fp4, q_sf),
+            kv=(k_fp4, k_sf),
+            weights=weights,
+            starts=ks,
+            lengths=compress_lens,
+            request_lengths=list(zip(q_lens_cpu, lc_per_req)),
+            topk=topk,
+            candidate_topk_blocks=indexer.candidate_topk_blocks,
+            candidate_block_size=indexer.candidate_block_size,
+            publish_candidates=indexer.is_candidate_source,
+            candidates=candidates,
+        )
+        if published is not None:
+            self.candidate_masks = published
         # ascending positions, padding last: the layout the consumers expect
         unselected = torch.iinfo(torch.int32).max
         selected = selected.masked_fill(selected < 0, unselected).sort(dim=-1).values
@@ -3143,42 +3157,6 @@ class DeepseekV4AttnBackend(
             raw_indices[:num_tokens, :topk] = torch.where(
                 chosen, selected - ks[:, None], -1
             )
-
-    def _publish_or_consume_candidates(
-        self, indexer, logits, compress_lens, lc_per_req, q_lens_cpu, empty_mask
-    ) -> None:
-        """Level one of the two-level top-k: publish block masks, or sink non-candidates."""
-        publish = [] if indexer.is_candidate_source else None
-        j = torch.arange(logits.shape[1], device=logits.device)
-        tok_start = 0
-        for b, (lc, t_len) in enumerate(zip(lc_per_req, q_lens_cpu)):
-            rows = slice(tok_start, tok_start + t_len)
-            tok_start += t_len
-            if lc == 0 or t_len == 0:
-                if publish is not None:
-                    publish.append(empty_mask)
-                continue
-            scores = logits[rows, :lc]
-            if publish is None:
-                scores.masked_fill_(~self.candidate_masks[b], -torch.inf)
-                continue
-            lens = compress_lens[rows, None]
-            # the block selection tells unreachable positions apart by -inf
-            scores.masked_fill_(j[None, :lc] >= lens, -torch.inf)
-            # the block selection pads and pools a copy of its rows; bound that copy
-            step = max(1, _TORCH_INDEXER_SCORE_BUDGET_BYTES // (lc * 4))
-            masks = [
-                select_candidate_blocks(
-                    scores[start : start + step],
-                    lens[start : start + step],
-                    topk_blocks=indexer.candidate_topk_blocks,
-                    block_size=indexer.candidate_block_size,
-                )
-                for start in range(0, t_len, step)
-            ]
-            publish.append(masks[0] if len(masks) == 1 else torch.cat(masks))
-        if publish is not None:
-            self.candidate_masks = publish
 
     def _low_ratio_index_topk_prefill_graph(self, layer, pos, q, w) -> None:
         """q/w come from live rows; metadata fixes the graph's context width."""
@@ -3434,12 +3412,13 @@ class DeepseekV4AttnBackend(
         if raw_indices is not None:
             raw_indices[:bs, :k] = torch.where(reach, idx, -1).to(torch.int32)
 
-    def _low_ratio_index_topk_torch(self, layer, x, q_lora, req, pos) -> None:
+    def _low_ratio_index_topk_torch(
+        self, layer, x, q_lora, req, pos, forward_batch
+    ) -> None:
         pool = self.token_to_kv_pool
         core = self.forward_metadata.core_metadata
         ratio = layer.compress_ratio
         indexer = layer.indexer
-        # Attention scans sparse_topk_lengths slots and skips -1 entries.
         page_indices = core.sparse_page_indices(ratio)
         raw_indices = core.sparse_raw_indices(ratio)
         page_indices.fill_(-1)
@@ -3447,43 +3426,62 @@ class DeepseekV4AttnBackend(
             raw_indices.fill_(-1)
         q = indexer.queries(q_lora, layer.freqs_cis[pos])
         weights = indexer.head_weights(x)
-        # A compressed position is visible once the query has passed its last token.
         compress_lens = (pos + 1) // ratio
         topk = indexer.index_topk
-        publish = [] if indexer.is_candidate_source else None
+        publish = (
+            PrefillCandidateBlocks(request_blocks=[])
+            if indexer.is_candidate_source
+            else None
+        )
         consume = self.candidate_masks if indexer.uses_candidates else None
-        for b, r in enumerate(torch.unique_consecutive(req).tolist()):
+        if indexer.uses_candidates and publish is None:
+            assert isinstance(
+                consume, PrefillCandidateBlocks
+            ), "prefill candidate blocks missing"
+        # Keep empty requests in the same positions as the dense producer.
+        request_ids = forward_batch.req_pool_indices.tolist()
+        contexts = forward_batch.seq_lens.tolist()
+        for b, r in enumerate(request_ids):
             tok = (req == r).nonzero().squeeze(1)
+            if tok.numel() == 0:
+                if publish is not None:
+                    lc = contexts[b] // ratio
+                    columns = min(
+                        indexer.candidate_topk_blocks,
+                        (lc + indexer.candidate_block_size - 1)
+                        // indexer.candidate_block_size,
+                    )
+                    publish.request_blocks.append(
+                        torch.empty((0, columns), dtype=torch.int32, device=pos.device)
+                    )
+                continue
             lens = compress_lens[tok]
             lc = int(lens.max().item())
             if lc == 0:
-                # Consumers address masks by request position, including empty requests.
                 if publish is not None:
-                    publish.append(
-                        torch.zeros(0, 0, dtype=torch.bool, device=pos.device)
+                    publish.request_blocks.append(
+                        torch.empty(
+                            (tok.numel(), 0), dtype=torch.int32, device=pos.device
+                        )
                     )
                 continue
             j = torch.arange(lc, device=pos.device)
             slots_j = self.req_to_token[r, j * ratio].to(torch.int64) // ratio
-            # Dequantize only this request's visible K rows; the full table is
-            # pool-sized.
             index_k = pool.get_low_ratio_index_k_dequant(layer.layer_id, slots_j)
             k = min(topk, lc)
-            # Every step below is per query row; chunk rows so the [rows, heads, lc]
-            # bf16 scores stay under the budget (16 GiB at once for a 16k-token prompt).
             rows_per_chunk = max(
                 1,
                 _TORCH_INDEXER_SCORE_BUDGET_BYTES // (q.shape[1] * lc * 2),
             )
-            masks = [] if publish is not None else None
+            blocks = [] if publish is not None else None
             for start in range(0, tok.numel(), rows_per_chunk):
                 rows = slice(start, start + rows_per_chunk)
                 tok_c, lens_c = tok[rows], lens[rows]
                 s = indexer.scores(q[tok_c], index_k, weights[tok_c])
                 s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
-                if masks is not None:
-                    masks.append(
-                        select_candidate_blocks(
+                if blocks is not None:
+                    blocks.append(
+                        select_candidate_block_ids(
                             s,
                             lens_c[:, None],
                             topk_blocks=indexer.candidate_topk_blocks,
@@ -3491,9 +3489,16 @@ class DeepseekV4AttnBackend(
                         )
                     )
                 elif consume is not None:
-                    s = s.masked_fill(~consume[b][rows], -torch.inf)
+                    s = s.masked_fill(
+                        ~candidate_block_mask(
+                            consume.request_blocks[b][rows],
+                            lc,
+                            indexer.candidate_block_size,
+                        ),
+                        -torch.inf,
+                    )
                 idx = s.topk(k, dim=-1, sorted=False).indices
-                if consume is not None and masks is None:
+                if consume is not None and blocks is None:
                     idx = _mask_topk_scores(s, idx)
                     idx = idx.masked_fill(idx < 0, lc)
                 idx = idx.sort(dim=-1).values
@@ -3503,8 +3508,10 @@ class DeepseekV4AttnBackend(
                 ).to(torch.int32)
                 if raw_indices is not None:
                     raw_indices[tok_c, :k] = torch.where(reach, idx, -1).to(torch.int32)
-            if masks is not None:
-                publish.append(torch.cat(masks) if len(masks) > 1 else masks[0])
+            if blocks is not None:
+                publish.request_blocks.append(
+                    torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+                )
         if publish is not None:
             self.candidate_masks = publish
 
