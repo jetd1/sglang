@@ -1,4 +1,9 @@
-# DeepSeek V4.1 Flash deployment overlay
+# DeepSeek V4.1 Flash 1214 — B300 Fast deployment overlay
+
+**B300 Fast only.** This bundle combines the 1214 common source at
+`8bc5bddf6765cc0743aa52cc1cfe8118d51913b2` with the low-ratio prefill
+files from `753de61181a658c4da6dde30835c837cb8ce2761`. For PRO use the
+separate common bundle, never this archive or its installed tree digest.
 
 This directory is the deployment source, independent of the repository's generic
 `python/` tree. This revision carries **DeepSeek-V4.1-Flash-1214 token-boundary
@@ -25,8 +30,8 @@ this runtime.
   guessed Git commit, is the exact baseline. The later compile layer adds only
   `.pyc` files, not replacement source.
 
-`runtime-overlay/sglang/` contains the entire recovered package: 4,752 regular
-files plus its internal `.clang-format` symlink, including headers, kernels,
+`runtime-overlay/sglang/` contains the entire recovered package: 4,752 image files,
+three new Fast modules and the internal `.clang-format` symlink, including headers, kernels,
 assets and third-party notices. Common fixes are already in that tree.
 `profiles/` contains complete replacement files for the optional sm120 changes.
 No native binary, model weight, production request, response, observer, or new
@@ -62,13 +67,14 @@ This is not a claim that the issue was never fixed before.
 | `srt/entrypoints/openai/chat_encoding.py` | Use the same boundary-aware tokenization in the shared standalone encoder | Keeps the public `encode_simple_chat` token-ID contract; no recipe or other new dependency |
 | `srt/parser/reasoning_parser.py` | Initialize continued DSV41 responses from the selected thinking mode | Literal `<think>` markers in the assistant prefix must not override the mode after span-aware tokenization; other models are unchanged |
 
-There are **thirteen changed regular files in the common tree**: nine inherited from
-`c3` and four for the 1214 encoding integration. The earlier description of eight
-omitted `decode_cuda_graph_runner.py`, which is also part of the inherited budget
-fix. The remaining baseline package files are retained byte-for-byte. Profile overrides
-never replace the consumer, parser, or environment file. The separate Fast candidate's
-one modified and three added runtime files are not silently reduced to the common
-`c3` installed-tree hash; retain its own validated combination for its later rollout.
+The B300 Fast tree modifies **14 image files**: nine inherited from `c3`,
+four for the 1214 protocol and `srt/layers/attention/deepseek_v4_backend.py`.
+It adds three modules under `srt/layers/attention`: `dsv4/candidate_blocks.py`,
+`dsv4/dense_prefill_indexer.py` and `mqa_logits_utils.py`. The installer checks
+these against `new_runtime_files` separately; they are absent from the image
+baseline and required after installation. Eager FP4 prefill uses bounded
+query tiles and compact candidate blocks, not a new native ABI. The Torch
+fallback shares the block format; decode/verify masks are unchanged.
 
 The logprob regression proves a consumer contract defect, not the identity of
 the live failing batch's list rows and **not** the cause or cure of PRO6K output
@@ -89,6 +95,12 @@ arbitrary matching wheel. No native build or ABI upgrade is part of this change.
 An image reference supplied to the installer is a deployment assertion, not an
 in-container proof of the running OCI digest. The deployment controller must pin
 and verify the actual image ID as well.
+
+Select `--profile b300` in the Fast entrypoint. Isolation is by **bundle**,
+not a device check. All profiles in this archive install the three Fast modules;
+`sm120 --sm120-shim off` would also install the Fast backend, while `on`
+replaces it with the frozen shim backend. The sm120 options below describe
+installer compatibility only, not deployment targets for this package.
 
 | Profile | Common tree | Extra-pool patch | Decode-indexer shim |
 | --- | --- | --- | --- |
@@ -166,8 +178,11 @@ Run the focused regression against the complete common tree, with the pinned
 runtime's test dependencies or a separately recorded CPU environment:
 
 ```bash
-PYTHONPATH=runtime-overlay python3 -m pytest -q tests/test_logprob_rows.py tests/test_overlay.py tests/test_sm120_extra_slots.py tests/test_dspark_request_budget.py tests/test_encoding_dsv41.py
+PYTHONPATH=runtime-overlay python3 -m pytest -q tests/test_logprob_rows.py tests/test_overlay.py tests/test_sm120_extra_slots.py tests/test_dspark_request_budget.py tests/test_encoding_dsv41.py tests/test_dense_prefill.py
 ```
+
+`tests/test_dense_prefill_gpu.py` requires native B300 execution. A CPU skip
+is not evidence of kernel, TP8, full-model, or long-context acceptance.
 
 The selected-token regression uses the real producer, output object and both
 normalization helpers. It covers mixed optional rows, all-Tensor rows, already

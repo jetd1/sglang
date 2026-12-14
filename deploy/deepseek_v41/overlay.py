@@ -16,11 +16,20 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def new_runtime_files(manifest):
+    added = manifest.get("new_runtime_files", {})
+    if added.keys() & manifest["baseline_files"].keys():
+        raise ValueError("new runtime files must not alter the image baseline")
+    return added
+
+
 def load_manifest():
     manifest = json.loads((ROOT / "manifest.json").read_text())
+    if manifest["runtime_files"].keys() != manifest["baseline_files"].keys():
+        raise ValueError("runtime file set must preserve the complete image baseline")
+    files = {**manifest["runtime_files"], **new_runtime_files(manifest)}
     artifacts = {
-        f"runtime-overlay/sglang/{name}": digest
-        for name, digest in manifest["runtime_files"].items()
+        f"runtime-overlay/sglang/{name}": digest for name, digest in files.items()
     }
     artifacts.update(manifest["overlay_files"])
     for name, digest in artifacts.items():
@@ -43,7 +52,8 @@ def desired_files(manifest, profile, shim):
         if shim == "on":
             groups.append("sm120-shim")
     desired = {
-        name: f"runtime-overlay/sglang/{name}" for name in manifest["runtime_files"]
+        name: f"runtime-overlay/sglang/{name}"
+        for name in (*manifest["runtime_files"], *new_runtime_files(manifest))
     }
     for group in groups:
         prefix = f"profiles/{group}/"
@@ -56,7 +66,10 @@ def desired_files(manifest, profile, shim):
 def artifact_hash(manifest, name):
     prefix = "runtime-overlay/sglang/"
     if name.startswith(prefix):
-        return manifest["runtime_files"][name[len(prefix) :]]
+        relative = name[len(prefix) :]
+        if relative in new_runtime_files(manifest):
+            return manifest["new_runtime_files"][relative]
+        return manifest["runtime_files"][relative]
     return manifest["overlay_files"][name]
 
 
@@ -74,11 +87,14 @@ def package_files(root):
 def check_package(root, manifest, desired, *, installed):
     actual = package_files(root)
     baseline = manifest["baseline_files"]
-    if actual.keys() != baseline.keys():
-        missing = sorted(baseline.keys() - actual.keys())
-        extra = sorted(actual.keys() - baseline.keys())
+    added = new_runtime_files(manifest)
+    missing = baseline.keys() - actual.keys()
+    if installed:
+        missing |= added.keys() - actual.keys()
+    extra = actual.keys() - (baseline.keys() | added.keys())
+    if missing or extra:
         raise ValueError(
-            f"package file set differs: missing={missing[:5]}, extra={extra[:5]}"
+            f"package file set differs: missing={sorted(missing)[:5]}, extra={sorted(extra)[:5]}"
         )
     links = {
         path.relative_to(root).as_posix(): path.readlink().as_posix()
@@ -94,6 +110,9 @@ def check_package(root, manifest, desired, *, installed):
         allowed = {final_hash} if installed else {baseline_hash, final_hash}
         if sha256(actual[name].read_bytes()) not in allowed:
             raise ValueError(f"package checksum mismatch: {name}")
+    for name, digest in added.items():
+        if name in actual and sha256(actual[name].read_bytes()) != digest:
+            raise ValueError(f"package checksum mismatch: {name}")
 
 
 def apply_overlay(root, manifest, desired, *, image_digest, verify=False):
@@ -108,8 +127,9 @@ def apply_overlay(root, manifest, desired, *, image_digest, verify=False):
         for name, source in desired.items():
             target = root / name
             data = (ROOT / source).read_bytes()
-            if target.read_bytes() == data:
+            if target.exists() and target.read_bytes() == data:
                 continue
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             # compileall in the base image creates timestamp-based caches.
             # Remove this module's cached code before a subsequent import.
@@ -130,7 +150,7 @@ def apply_overlay(root, manifest, desired, *, image_digest, verify=False):
         "installed_files": {
             name: artifact_hash(manifest, source)
             for name, source in sorted(desired.items())
-            if artifact_hash(manifest, source) != manifest["baseline_files"][name]
+            if artifact_hash(manifest, source) != manifest["baseline_files"].get(name)
         },
     }
 
@@ -138,16 +158,21 @@ def apply_overlay(root, manifest, desired, *, image_digest, verify=False):
 def pack(manifest, output):
     names = ["LICENSE", "README.md", "manifest.json", "overlay.py"]
     names += sorted(manifest["overlay_files"])
-    names += [f"runtime-overlay/sglang/{name}" for name in manifest["runtime_files"]]
+    names += [
+        f"runtime-overlay/sglang/{name}"
+        for name in (*manifest["runtime_files"], *new_runtime_files(manifest))
+    ]
     names += [
         f"runtime-overlay/sglang/{name}" for name in manifest["baseline_symlinks"]
     ]
     names += [
-        "tests/test_encoding_dsv41.py",
         "tests/test_logprob_rows.py",
         "tests/test_overlay.py",
         "tests/test_sm120_extra_slots.py",
         "tests/test_dspark_request_budget.py",
+        "tests/test_encoding_dsv41.py",
+        "tests/test_dense_prefill.py",
+        "tests/test_dense_prefill_gpu.py",
     ]
     # Exclusive create: never overwrite an earlier deployment artifact.
     with output.open("xb") as stream:

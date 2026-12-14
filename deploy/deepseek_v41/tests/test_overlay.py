@@ -95,6 +95,20 @@ class TestOverlayPackage(CustomTestCase):
             overlay.sha256(original.encode()), manifest["baseline_files"][consumer]
         )
         digest = manifest["runtime"]["accepted_image_digests"][0]
+        backend = "srt/layers/attention/deepseek_v4_backend.py"
+        # The frozen shim is an append-only wrapper around the exact image file.
+        # Start from its verified prefix, not the new common backend: changing
+        # an already-installed architecture profile must remain forbidden.
+        baseline_backend = (
+            (ROOT / "profiles/sm120-shim" / backend)
+            .read_bytes()
+            .partition(
+                b"# [2026-10-21 dsv41-pro6000-batch] sm120 decode indexer metadata shim."
+            )[0]
+        )
+        self.assertEqual(
+            overlay.sha256(baseline_backend), manifest["baseline_files"][backend]
+        )
         for profile, shim in (("b300", None), ("sm120", "off"), ("sm120", "on")):
             with self.subTest(profile=profile, shim=shim):
                 with tempfile.TemporaryDirectory() as directory:
@@ -105,6 +119,7 @@ class TestOverlayPackage(CustomTestCase):
                         symlinks=True,
                         ignore=shutil.ignore_patterns("__pycache__"),
                     )
+                    (root / backend).write_bytes(baseline_backend)
                     target = root / consumer
                     target.write_text(original)
                     cache = (
@@ -128,6 +143,26 @@ class TestOverlayPackage(CustomTestCase):
                     overlay.apply_overlay(
                         root, manifest, desired, image_digest=digest, verify=True
                     )
+                    if profile == "b300":
+                        with self.assertRaisesRegex(
+                            ValueError, "deepseek_v4_backend.py"
+                        ):
+                            overlay.apply_overlay(
+                                root,
+                                manifest,
+                                overlay.desired_files(manifest, "sm120", "on"),
+                                image_digest=digest,
+                            )
+                        self.assertEqual(
+                            overlay.apply_overlay(
+                                root,
+                                manifest,
+                                desired,
+                                image_digest=digest,
+                                verify=True,
+                            ),
+                            first,
+                        )
                     # A legacy late copy must fail final verification, not hide
                     # the new consumer behind a previously successful install.
                     target.write_text(original)
@@ -137,6 +172,92 @@ class TestOverlayPackage(CustomTestCase):
                         overlay.apply_overlay(
                             root, manifest, desired, image_digest=digest, verify=True
                         )
+
+    def test_added_runtime_files_fresh_idempotent_and_verify(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "installed"
+            root.mkdir()
+            (root / "consumer.py").write_text("old")
+            source = Path(directory) / "source"
+            (source / "runtime-overlay/sglang/subdir").mkdir(parents=True)
+            (source / "runtime-overlay/sglang/consumer.py").write_text("new")
+            (source / "runtime-overlay/sglang/subdir/helper.py").write_text("helper")
+            manifest = {
+                "runtime": {
+                    "accepted_image_digests": ["synthetic-image"],
+                    "source_layer": "baseline",
+                },
+                "overlay_version": "synthetic",
+                "baseline_files": {"consumer.py": overlay.sha256(b"old")},
+                "runtime_files": {"consumer.py": overlay.sha256(b"new")},
+                "new_runtime_files": {"subdir/helper.py": overlay.sha256(b"helper")},
+                "baseline_symlinks": {},
+                "overlay_files": {},
+            }
+            (source / "manifest.json").write_text(json.dumps(manifest))
+            desired = {
+                name: f"runtime-overlay/sglang/{name}"
+                for name in ("consumer.py", "subdir/helper.py")
+            }
+            with patch.object(overlay, "ROOT", source):
+                self.assertEqual(overlay.load_manifest(), manifest)
+                self.assertEqual(overlay.desired_files(manifest, "b300", None), desired)
+                first = overlay.apply_overlay(
+                    root, manifest, desired, image_digest="synthetic-image"
+                )
+                self.assertIn("subdir/helper.py", first["installed_files"])
+                self.assertEqual((root / "subdir/helper.py").read_text(), "helper")
+                mtime = (root / "subdir/helper.py").stat().st_mtime_ns
+                self.assertEqual(
+                    overlay.apply_overlay(
+                        root, manifest, desired, image_digest="synthetic-image"
+                    ),
+                    first,
+                )
+                self.assertEqual((root / "subdir/helper.py").stat().st_mtime_ns, mtime)
+                overlay.apply_overlay(
+                    root, manifest, desired, image_digest="synthetic-image", verify=True
+                )
+                for failure in ("wrong-hash", "missing", "unknown-extra"):
+                    with self.subTest(failure=failure):
+                        helper = root / "subdir/helper.py"
+                        helper.write_text(
+                            "bad" if failure == "wrong-hash" else "helper"
+                        )
+                        if failure == "missing":
+                            helper.unlink()
+                        if failure == "unknown-extra":
+                            (root / "unknown.py").write_text("unexpected")
+                        with self.assertRaises(ValueError):
+                            overlay.apply_overlay(
+                                root,
+                                manifest,
+                                desired,
+                                image_digest="synthetic-image",
+                                verify=True,
+                            )
+                        helper.write_text("helper")
+                        if failure == "unknown-extra":
+                            (root / "unknown.py").unlink()
+                helper.write_text("bad")
+                (root / "consumer.py").write_text("old")
+                with self.assertRaises(ValueError):
+                    overlay.apply_overlay(
+                        root, manifest, desired, image_digest="synthetic-image"
+                    )
+                self.assertEqual((root / "consumer.py").read_text(), "old")
+                for invalid in (
+                    {**manifest, "runtime_files": {}},
+                    {
+                        **manifest,
+                        "new_runtime_files": {"consumer.py": overlay.sha256(b"new")},
+                    },
+                ):
+                    (source / "manifest.json").write_text(json.dumps(invalid))
+                    with self.assertRaisesRegex(ValueError, "baseline"):
+                        overlay.load_manifest()
 
     def test_archive_is_reproducible_and_complete(self):
         manifest = overlay.load_manifest()
@@ -167,11 +288,23 @@ class TestOverlayPackage(CustomTestCase):
                 contents["deepseek_v41/tests/test_dspark_request_budget.py"],
                 (ROOT / "tests/test_dspark_request_budget.py").read_bytes(),
             )
+            for name in (
+                "test_encoding_dsv41.py",
+                "test_dense_prefill.py",
+                "test_dense_prefill_gpu.py",
+            ):
+                self.assertEqual(
+                    contents[f"deepseek_v41/tests/{name}"],
+                    (ROOT / "tests" / name).read_bytes(),
+                )
             for name, digest in packed["overlay_files"].items():
                 self.assertEqual(
                     overlay.sha256(contents[f"deepseek_v41/{name}"]), digest
                 )
-            for name, digest in packed["runtime_files"].items():
+            for name, digest in {
+                **packed["runtime_files"],
+                **packed.get("new_runtime_files", {}),
+            }.items():
                 self.assertEqual(
                     overlay.sha256(
                         contents[f"deepseek_v41/runtime-overlay/sglang/{name}"]
