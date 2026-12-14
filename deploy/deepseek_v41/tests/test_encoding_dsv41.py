@@ -139,6 +139,54 @@ def test_thinking_budget(effort, budget):
     )
 
 
+@pytest.mark.parametrize("thinking", [False, True])
+def test_thinking_literal_assistant_continuation_parser(tokenizer, thinking):
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+    from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+    previous = "literal " + ("</think>" if thinking else "<think>")
+    request = ChatCompletionRequest(
+        messages=[
+            {"role": "user", "content": "continue"},
+            {"role": "assistant", "content": previous},
+        ],
+        continue_final_message=True,
+        chat_template_kwargs={"thinking": thinking},
+    )
+    parser = ReasoningParser(
+        model_type="deepseek-v41",
+        stream_reasoning=True,
+        force_reasoning=thinking,
+        request=request,
+    )
+    result = parser.parse_stream_chunk("generated")
+    assert (result[0] or None, result[1] or None) == (
+        ("generated", None) if thinking else (None, "generated")
+    )
+    result = parser.parse_non_stream("final")
+    assert (result[0] or None, result[1] or None) == (
+        ("final", None) if thinking else (None, "final")
+    )
+
+
+def test_first_snapshot_discards_backend_padding_and_truncation(tokenizer):
+    from tokenizers import Tokenizer, pre_tokenizers
+
+    source = tokenizer.backend_tokenizer.to_str()
+    padded = Tokenizer.from_str(source)
+    padded.enable_padding(length=16)
+    prompt = enc.encode_messages([{"role": "user", "content": "hello"}], "chat")
+    backend = SimpleNamespace(backend_tokenizer=padded)
+    assert enc.tokenize_prompt(prompt, backend) == [1, 3, 0, 4, 7]
+
+    truncated = Tokenizer.from_str(source)
+    truncated.pre_tokenizer = pre_tokenizers.Whitespace()
+    truncated.enable_truncation(2)
+    prompt = enc.encode_messages([{"role": "user", "content": "one two three"}], "chat")
+    backend = SimpleNamespace(backend_tokenizer=truncated)
+    assert enc.tokenize_prompt(prompt, backend) == [1, 3, 0, 0, 0, 4, 7]
+
+
 if __name__ == "__main__":
     import sys
 

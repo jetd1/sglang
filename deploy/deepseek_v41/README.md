@@ -1,12 +1,13 @@
 # DeepSeek V4.1 Flash deployment overlay
 
 This directory is the deployment source, independent of the repository's generic
-`python/` tree. This revision is an **offline sm120 + DSPARK request-budget
-candidate**, based on the validated `deploy/deepseek-v4.1-flash-overlay` baseline
-commit `dd3618209ea01705d07f36ecf56b24a2f536743c` and carried on the
-`04d1bda93308b4aeb6d0c625033f650da6b3be16` source tree. Package the candidate from
-its own worktree branch and pin an immutable commit; the shared deployment branch
-and production references have not been advanced. Four frozen single-GPU synthetic
+`python/` tree. This revision carries **DeepSeek-V4.1-Flash-1214 token-boundary
+adaptation**, based on the validated complete-overlay commit
+`c3c16e83f5ec02108e8f50bb32d7e7f88b8d4094`. Its earlier fixes derive from the
+`dd3618209ea01705d07f36ecf56b24a2f536743c` and `04d1bda93308b4aeb6d0c625033f650da6b3be16`
+source trees. Package the candidate from its own worktree branch and pin an immutable
+commit; changing the shared deployment branch is a separate recorded action. The 1214
+revision is a CPU-verified candidate, not a deployed-model acceptance. Four frozen single-GPU synthetic
 prefill cases satisfy their numerical criteria; the request-budget change has
 real-function CPU regressions only. Isolated full-model/long-task gates remain
 unpassed. Do **not** `pip install` this checkout, put its generic `python/` on
@@ -56,11 +57,18 @@ This is not a claim that the issue was never fixed before.
 | `srt/speculative/dspark_components/dspark_worker_v2.py` | Budget-capped rows run the live window through a ragged layout on the eager path; folding is disabled for capped steps | Same candidate; no full-width graph replay for capped rows |
 | `srt/speculative/dspark_components/dspark_verify.py` / `srt/speculative/dflash_info.py` | `allow_cuda_graph` gates the target-verify graph on budget-capped steps | Same candidate; plumbing only |
 | `srt/managers/scheduler.py` | Overlap loop drains the pending result before a budget-limited window and filters finished rows, so zero-budget rows finish instead of verifying a bonus token | Same candidate; `_needs_dspark_budget_sync` engages only within `2 * draft_token_num` of a request's budget |
+| `srt/entrypoints/openai/encoding_dsv41.py` | Retain control-token spans through rendering, fast-tokenizer encoding, tool/result images and assistant grounding | Adapt the official 1214 `_Prompt`/`tokenize_prompt` while preserving the existing public encoder signature, reasoning-history policy and numeric effort; explicit low/high/xhigh/max now mean 50/75/75/100 as in the reference |
+| `srt/entrypoints/openai/serving_chat.py` | Consume those spans in the serving path and map OpenAI effort aliases | `medium`/`minimal`/`none` normalization keeps the separately configured `SGLANG_DSV41_REASONING_EFFORT=max` fallback; image and continuation boundary handling does not reorder data |
+| `srt/entrypoints/openai/chat_encoding.py` | Use the same boundary-aware tokenization in the shared standalone encoder | Keeps the public `encode_simple_chat` token-ID contract; no recipe or other new dependency |
+| `srt/parser/reasoning_parser.py` | Initialize continued DSV41 responses from the selected thinking mode | Literal `<think>` markers in the assistant prefix must not override the mode after span-aware tokenization; other models are unchanged |
 
-There are exactly eight changed regular files in the common tree (three baseline
-fixes plus five request-budget files). The remaining baseline package files are
-retained byte-for-byte. Profile overrides never replace the consumer, parser, or
-environment file.
+There are **thirteen changed regular files in the common tree**: nine inherited from
+`c3` and four for the 1214 encoding integration. The earlier description of eight
+omitted `decode_cuda_graph_runner.py`, which is also part of the inherited budget
+fix. The remaining baseline package files are retained byte-for-byte. Profile overrides
+never replace the consumer, parser, or environment file. The separate Fast candidate's
+one modified and three added runtime files are not silently reduced to the common
+`c3` installed-tree hash; retain its own validated combination for its later rollout.
 
 The logprob regression proves a consumer contract defect, not the identity of
 the live failing batch's list rows and **not** the cause or cure of PRO6K output
@@ -158,7 +166,7 @@ Run the focused regression against the complete common tree, with the pinned
 runtime's test dependencies or a separately recorded CPU environment:
 
 ```bash
-PYTHONPATH=runtime-overlay python3 -m pytest -q tests/test_logprob_rows.py tests/test_overlay.py tests/test_sm120_extra_slots.py tests/test_dspark_request_budget.py
+PYTHONPATH=runtime-overlay python3 -m pytest -q tests/test_logprob_rows.py tests/test_overlay.py tests/test_sm120_extra_slots.py tests/test_dspark_request_budget.py tests/test_encoding_dsv41.py
 ```
 
 The selected-token regression uses the real producer, output object and both

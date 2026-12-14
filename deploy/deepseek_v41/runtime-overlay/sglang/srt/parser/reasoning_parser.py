@@ -2097,6 +2097,12 @@ class ReasoningParser:
         ):
             kwargs["continue_final_message"] = True
             kwargs["previous_content"] = request.messages[-1].content
+            if model_type.lower() == "deepseek-v41" and isinstance(
+                request.messages[-1].content, str
+            ):
+                # The annotated prompt treats the prior text as literal, so its
+                # marker characters must not override the request's thinking mode.
+                kwargs["previous_content"] = ""
 
         if chat_template_kwargs.get("force_nonempty_content") is True:
             kwargs["force_nonempty_content"] = True
